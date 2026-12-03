@@ -120,9 +120,7 @@ impl Contract for JsonSchema {
     fn validate(&self, stream: &Stream) -> Result<ValidationResult, ContractError> {
         let Some(schema) = &self.schema else {
             use serde::Deserialize as _;
-            let reader = stream.reader().map_err(|failed| {
-                ContractError::new(format!("the Stream cannot be read: {failed}"))
-            })?;
+            let reader = stream.reader().map_err(contract::unread)?;
             let reading = std::io::BufReader::with_capacity(64 * 1024, reader);
             let mut document = serde_json::Deserializer::from_reader(reading);
             let held =
