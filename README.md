@@ -1,7 +1,7 @@
 # xmip-core-contract-json-schema
 
 The JSON content contract, a technology of
-[xmip-core-contract](https://github.com/IlleNilsson/xmip-core-contract).
+[xmip-core-contract](https://github.com/xmip-io/xmip-core-contract).
 
 Two claims. **Well-formedness is a given**: every Stream this contract sees is
 parsed, and a Stream that is not JSON fails with the line and column. **Conformance
@@ -56,4 +56,4 @@ nothing the contract capability does not.
 ## Verification
 
 The included workflow is manual-only and calls the versioned shared workflow at
-`IlleNilsson/.github@v1`.
+`xmip-io/.github@v1`.
