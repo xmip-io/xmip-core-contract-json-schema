@@ -500,7 +500,7 @@ mod tests {
             ["format"]
         );
         assert_eq!(
-            codes(&of("email"), &json!("ilian@example.se")),
+            codes(&of("email"), &json!("alice@example.com")),
             [] as [std::string::String; 0]
         );
         assert_eq!(codes(&of("email"), &json!("nobody")), ["format"]);
