@@ -37,7 +37,12 @@ codec = { workspace = true, optional = true }
 # The code and its declaration: the contract guide,
 # module/core/capability/contract/doc/adding-a-contract.md.
 default = [
-    "declaration", "dep:contract", "dep:stream", "dep:serde_json", "dep:serde", "dep:regex",
+    "declaration",
+    "dep:contract",
+    "dep:stream",
+    "dep:serde_json",
+    "dep:serde",
+    "dep:regex",
     "dep:codec",
 ]
 # The declaration alone.
