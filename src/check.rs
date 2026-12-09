@@ -400,7 +400,7 @@ mod tests {
     /// `instance` held to `schema`, read from the bytes it is written in.
     fn issues(schema: &Value, instance: &Value) -> Vec<ValidationIssue> {
         Schema::compile(schema)
-            .expect("a schema")
+            .expect("the test's schema should compile")
             .check(instance, instance.to_string().len())
     }
 

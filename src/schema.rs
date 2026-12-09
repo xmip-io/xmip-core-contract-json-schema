@@ -179,13 +179,12 @@ impl Schema {
 
 /// The first `$ref` under `value` that is not a fragment of the document
 /// itself.
-fn outside(value: &Value) -> Option<String> {
+fn outside(value: &Value) -> Option<&str> {
     match value {
         Value::Object(object) => object
             .get("$ref")
             .and_then(Value::as_str)
             .filter(|reference| !reference.starts_with('#'))
-            .map(str::to_string)
             .or_else(|| object.values().find_map(outside)),
         Value::Array(items) => items.iter().find_map(outside),
         _ => None,
@@ -317,10 +316,12 @@ mod tests {
     #[test]
     fn a_reference_outside_the_schema_is_refused_and_never_fetched() {
         let remote = json!({ "properties": { "a": { "$ref": "https://example.test/a.json" } } });
-        let refused = Schema::compile(&remote).expect_err("refused");
+        let refused =
+            Schema::compile(&remote).expect_err("a reference outside the schema should be refused");
         assert!(refused.to_string().contains("over a network"), "{refused}");
         let other = json!({ "items": [{ "$ref": "common.json#/$defs/id" }] });
-        let refused = Schema::compile(&other).expect_err("refused");
+        let refused =
+            Schema::compile(&other).expect_err("a reference outside the schema should be refused");
         assert!(
             refused.to_string().contains("another document"),
             "{refused}"
@@ -334,10 +335,13 @@ mod tests {
     #[test]
     fn a_schema_is_an_object_or_a_boolean_and_is_named_by_id_or_title() {
         assert!(Schema::compile(&json!("no")).is_err());
-        assert_eq!(Schema::compile(&json!(true)).expect("true").name(), "bound");
+        let admitting = Schema::compile(&json!(true)).expect("true should be a schema");
+        assert_eq!(admitting.name(), "bound");
         let titled = json!({ "title": "order", "$id": "urn:order" });
         assert_eq!(
-            Schema::compile(&titled).expect("titled").name(),
+            Schema::compile(&titled)
+                .expect("a titled schema should compile")
+                .name(),
             "urn:order"
         );
     }
@@ -349,7 +353,7 @@ mod tests {
                 "items": { "$ref": "#/$defs/node" } } } } },
             "$ref": "#/$defs/node"
         });
-        let schema = Schema::compile(&tree).expect("compiles");
+        let schema = Schema::compile(&tree).expect("a recursive schema should compile");
         // The root, node, children and its items: four objects, four nodes.
         assert_eq!(schema.nodes.len(), 4);
     }
