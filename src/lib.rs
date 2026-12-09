@@ -317,6 +317,10 @@ mod tests {
     /// Binds `schema` as a Location does and holds `document` to it, on a
     /// thread of its own with `stack` and [`DEADLINE`]: the refusal at bind,
     /// or every issue the document raised.
+    #[expect(
+        clippy::unwrap_in_result,
+        reason = "a thread that does not start or a hold past the deadline fails the test"
+    )]
     fn held_on(
         stack: usize,
         schema: Value,
@@ -446,7 +450,7 @@ mod tests {
         // Each schema holds the place to the next twice: 2^40 walks unbounded.
         let doubling = linked(
             40,
-            |next| json!({ "allOf": [{ "$ref": next.clone() }, { "$ref": next }] }),
+            |next| json!({ "allOf": [{ "$ref": next }, { "$ref": next }] }),
         );
         let stopped =
             held(doubling, "\"x\"".into()).expect("the schema should bind, not be refused");

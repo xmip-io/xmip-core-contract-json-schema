@@ -229,6 +229,10 @@ impl<'a> Compiler<'a> {
             })
     }
 
+    #[expect(
+        clippy::map_err_ignore,
+        reason = "a pattern that is none is reported by its own text, where a Stream meets it"
+    )]
     fn keywords(&mut self, keywords: &'a Map<String, Value>) -> Keywords {
         let number = |name: &str| keywords.get(name).and_then(Value::as_f64);
         let count = |name: &str| keywords.get(name).and_then(Value::as_u64);

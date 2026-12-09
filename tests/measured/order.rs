@@ -3,7 +3,7 @@
 //! `src/lib.rs` takes it for its tests with `#[path]`.
 
 /// An order: an id and at least one line, each a sku and a quantity.
-pub fn order_schema() -> serde_json::Value {
+pub(crate) fn order_schema() -> serde_json::Value {
     serde_json::json!({
         "$id": "order",
         "type": "object",
