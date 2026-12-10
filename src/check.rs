@@ -400,7 +400,7 @@ mod tests {
     /// `instance` held to `schema`, read from the bytes it is written in.
     fn issues(schema: &Value, instance: &Value) -> Vec<ValidationIssue> {
         Schema::compile(schema)
-            .expect("a schema")
+            .expect("the test's schema should compile")
             .check(instance, instance.to_string().len())
     }
 
@@ -417,10 +417,7 @@ mod tests {
             "$defs": { "id": { "type": "string" } },
             "properties": { "id": { "$ref": "#/$defs/id" } }
         });
-        assert_eq!(
-            codes(&schema, &json!({"id": "x"})),
-            [] as [std::string::String; 0]
-        );
+        assert_eq!(codes(&schema, &json!({"id": "x"})), [] as [String; 0]);
         assert_eq!(codes(&schema, &json!({"id": 1})), ["type"]);
         let dangling = json!({ "$ref": "#/$defs/nowhere" });
         assert_eq!(codes(&dangling, &json!(1)), ["$ref"]);
@@ -434,14 +431,14 @@ mod tests {
     #[test]
     fn integer_admits_a_whole_float_and_refuses_a_fraction() {
         let schema = json!({ "type": "integer" });
-        assert_eq!(codes(&schema, &json!(2.0)), [] as [std::string::String; 0]);
+        assert_eq!(codes(&schema, &json!(2.0)), [] as [String; 0]);
         assert_eq!(codes(&schema, &json!(2.5)), ["type"]);
     }
 
     #[test]
     fn composition_keywords_report_as_themselves() {
         let one = json!({ "oneOf": [{ "type": "string" }, { "type": "number" }] });
-        assert_eq!(codes(&one, &json!("s")), [] as [std::string::String; 0]);
+        assert_eq!(codes(&one, &json!("s")), [] as [String; 0]);
         assert_eq!(codes(&one, &json!(true)), ["oneOf"]);
         let not = json!({ "not": { "type": "null" } });
         assert_eq!(codes(&not, &json!(null)), ["not"]);
@@ -462,10 +459,7 @@ mod tests {
     #[test]
     fn a_pattern_is_an_unanchored_search_and_a_bad_one_is_named() {
         let schema = json!({ "pattern": "[A-Z]{2}\\d{4}" });
-        assert_eq!(
-            codes(&schema, &json!("ref SE1234 ok")),
-            [] as [std::string::String; 0]
-        );
+        assert_eq!(codes(&schema, &json!("ref SE1234 ok")), [] as [String; 0]);
         assert_eq!(codes(&schema, &json!("se1234")), ["pattern"]);
         let broken = json!({ "pattern": "(" });
         let named = issues(&broken, &json!("x"));
@@ -475,25 +469,16 @@ mod tests {
     #[test]
     fn formats_are_asserted_not_annotated() {
         let of = |format: &str| json!({ "format": format });
-        assert_eq!(
-            codes(&of("date"), &json!("2026-09-07")),
-            [] as [std::string::String; 0]
-        );
+        assert_eq!(codes(&of("date"), &json!("2026-09-07")), [] as [String; 0]);
         assert_eq!(codes(&of("date"), &json!("2026-13-07")), ["format"]);
         assert_eq!(codes(&of("date"), &json!("2026-02-31")), ["format"]);
         assert_eq!(codes(&of("date"), &json!("2026-02-29")), ["format"]);
-        assert_eq!(
-            codes(&of("date"), &json!("2028-02-29")),
-            [] as [std::string::String; 0]
-        );
-        assert_eq!(
-            codes(&of("time"), &json!("13:45:00Z")),
-            [] as [std::string::String; 0]
-        );
+        assert_eq!(codes(&of("date"), &json!("2028-02-29")), [] as [String; 0]);
+        assert_eq!(codes(&of("time"), &json!("13:45:00Z")), [] as [String; 0]);
         assert_eq!(codes(&of("time"), &json!("25:45:00Z")), ["format"]);
         assert_eq!(
             codes(&of("date-time"), &json!("2026-09-07T13:45:00+02:00")),
-            [] as [std::string::String; 0]
+            [] as [String; 0]
         );
         assert_eq!(
             codes(&of("date-time"), &json!("2026-02-31T13:45:00Z")),
@@ -501,26 +486,20 @@ mod tests {
         );
         assert_eq!(
             codes(&of("email"), &json!("alice@example.com")),
-            [] as [std::string::String; 0]
+            [] as [String; 0]
         );
         assert_eq!(codes(&of("email"), &json!("nobody")), ["format"]);
-        assert_eq!(
-            codes(&of("uri"), &json!("xmip:///")),
-            [] as [std::string::String; 0]
-        );
-        assert_eq!(
-            codes(&of("ipv6"), &json!("::1")),
-            [] as [std::string::String; 0]
-        );
+        assert_eq!(codes(&of("uri"), &json!("xmip:///")), [] as [String; 0]);
+        assert_eq!(codes(&of("ipv6"), &json!("::1")), [] as [String; 0]);
         assert_eq!(
             codes(&of("uuid"), &json!("0192b6d4-7c3e-7f3a-9b2a-3d4e5f6a7b8c")),
-            [] as [std::string::String; 0]
+            [] as [String; 0]
         );
         assert_eq!(codes(&of("uuid"), &json!("not-a-uuid")), ["format"]);
         assert_eq!(codes(&of("regex"), &json!("(")), ["format"]);
         assert_eq!(
             codes(&of("hostname-we-do-not-check"), &json!("anything")),
-            [] as [std::string::String; 0]
+            [] as [String; 0]
         );
     }
 }

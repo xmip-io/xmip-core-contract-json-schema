@@ -43,6 +43,7 @@ use xcore::settings::Settings;
 
 /// The JSON contract, bare or bound to a schema.
 #[cfg(feature = "default")]
+#[derive(Debug)]
 pub struct JsonSchema {
     descriptor: ContractDescriptor,
     schema: Option<Schema>,
@@ -54,7 +55,7 @@ impl JsonSchema {
     #[must_use]
     pub fn new() -> Self {
         Self {
-            descriptor: descriptor("json-schema"),
+            descriptor: descriptor("json-schema".to_string()),
             schema: None,
         }
     }
@@ -67,7 +68,7 @@ impl JsonSchema {
     pub fn with_schema(schema: &Value) -> Result<Self, ContractError> {
         let schema = Schema::compile(schema)?;
         Ok(Self {
-            descriptor: descriptor(&format!("json-schema:{}", schema.name())),
+            descriptor: descriptor(format!("json-schema:{}", schema.name())),
             schema: Some(schema),
         })
     }
@@ -87,9 +88,9 @@ impl Default for JsonSchema {
 }
 
 #[cfg(feature = "default")]
-fn descriptor(id: &str) -> ContractDescriptor {
+fn descriptor(id: String) -> ContractDescriptor {
     ContractDescriptor {
-        id: ContractId(id.to_string()),
+        id: ContractId(id),
         version: "1".to_string(),
         representation: "application/json".to_string(),
     }
@@ -102,15 +103,13 @@ impl Contract for JsonSchema {
     }
 
     fn identify(&self, stream: &Stream) -> Result<bool, ContractError> {
-        if stream.media_type().is_some_and(is_json_media_type) {
+        if stream.media_type().is_some_and(contract::media::is_json) {
             return Ok(true);
         }
-        let first = stream
-            .load()?
-            .iter()
-            .copied()
-            .find(|byte| !byte.is_ascii_whitespace());
-        Ok(matches!(first, Some(b'{' | b'[')))
+        Ok(matches!(
+            stream.load()?.trim_ascii_start().first(),
+            Some(b'{' | b'[')
+        ))
     }
 
     /// Bare, the Stream is read a piece at a time and nothing of it is kept,
@@ -140,12 +139,6 @@ impl Contract for JsonSchema {
 }
 
 #[cfg(feature = "default")]
-fn is_json_media_type(media_type: &str) -> bool {
-    let essence = media_type.split(';').next().unwrap_or("").trim();
-    essence.eq_ignore_ascii_case("application/json") || essence.ends_with("+json")
-}
-
-#[cfg(feature = "default")]
 fn malformed(error: &serde_json::Error) -> ValidationResult {
     ValidationResult::of(vec![ValidationIssue::at(
         "malformed",
@@ -157,6 +150,7 @@ fn malformed(error: &serde_json::Error) -> ValidationResult {
 /// Loads the contract a Location names: an empty reference is the bare
 /// contract, anything else is the path of a schema file.
 #[cfg(feature = "default")]
+#[derive(Debug)]
 pub struct JsonSchemaFactory;
 
 #[cfg(feature = "default")]
@@ -204,11 +198,11 @@ mod tests {
         let bare = JsonSchema::new();
         let held = bare
             .validate(&stream(r#"{"any":"shape"}"#, None))
-            .expect("validates");
+            .expect("a Stream in memory should be judged");
         assert!(held.valid);
         let broken = bare
             .validate(&stream("{not json", None))
-            .expect("validates");
+            .expect("a Stream in memory should be judged");
         assert_eq!(broken.issues[0].code, "malformed");
         assert!(
             broken.issues[0]
@@ -220,18 +214,22 @@ mod tests {
 
     #[test]
     fn bound_contract_holds_a_conforming_order() {
-        let bound = JsonSchema::with_schema(&order_schema()).expect("a schema");
+        let bound = JsonSchema::with_schema(&order_schema()).expect("the order schema should bind");
         assert_eq!(bound.descriptor().id.0, "json-schema:order");
         let text = r#"{"id":"A1","lines":[{"sku":"X","qty":2}]}"#;
-        let held = bound.validate(&stream(text, None)).expect("validates");
+        let held = bound
+            .validate(&stream(text, None))
+            .expect("a Stream in memory should be judged");
         assert!(held.valid, "issues: {:?}", held.issues);
     }
 
     #[test]
     fn bound_contract_names_every_departure_with_its_path() {
-        let bound = JsonSchema::with_schema(&order_schema()).expect("a schema");
+        let bound = JsonSchema::with_schema(&order_schema()).expect("the order schema should bind");
         let text = r#"{"id":"","lines":[{"sku":1,"qty":0}],"extra":true}"#;
-        let held = bound.validate(&stream(text, None)).expect("validates");
+        let held = bound
+            .validate(&stream(text, None))
+            .expect("a Stream in memory should be judged");
         assert!(!held.valid);
         let paths: Vec<&str> = held
             .issues
@@ -255,17 +253,20 @@ mod tests {
         let bare = JsonSchema::new();
         assert!(
             bare.identify(&stream("x", Some("application/json")))
-                .expect("identifies")
+                .expect("a Stream in memory should be looked at")
         );
         assert!(
             bare.identify(&stream("x", Some("application/ld+json; charset=utf-8")))
-                .expect("identifies")
+                .expect("a Stream in memory should be looked at")
         );
-        assert!(bare.identify(&stream("  [1]", None)).expect("identifies"));
+        assert!(
+            bare.identify(&stream("  [1]", None))
+                .expect("a Stream in memory should be looked at")
+        );
         assert!(
             !bare
                 .identify(&stream("a,b", Some("text/csv")))
-                .expect("identifies")
+                .expect("a Stream in memory should be looked at")
         );
     }
 
@@ -273,18 +274,22 @@ mod tests {
     fn the_factory_loads_bare_and_bound() {
         let factory = JsonSchemaFactory;
         assert_eq!(factory.technology(), "json-schema");
-        let bare = factory.load("").expect("bare");
+        let bare = factory
+            .load("")
+            .expect("an empty reference should load the bare contract");
         assert_eq!(bare.descriptor().id.0, "json-schema");
         let dir = file::temporary::Folder::new("json-schema");
         let file = dir.join("order.schema.json");
-        std::fs::write(&file, order_schema().to_string()).expect("write schema");
+        std::fs::write(&file, order_schema().to_string())
+            .expect("the schema should be written to the test's folder");
         let bound = factory
-            .load(file.to_str().expect("utf-8 path"))
-            .expect("bound");
+            .load(file.to_str().expect("the test's folder should be UTF-8"))
+            .expect("the schema file should bind");
         assert_eq!(bound.descriptor().id.0, "json-schema:order");
+        let missing = dir.join("missing.json");
         assert!(
             factory
-                .load(dir.join("missing.json").to_str().expect("path"))
+                .load(missing.to_str().expect("the test's folder should be UTF-8"))
                 .is_err()
         );
     }
@@ -312,6 +317,10 @@ mod tests {
     /// Binds `schema` as a Location does and holds `document` to it, on a
     /// thread of its own with `stack` and [`DEADLINE`]: the refusal at bind,
     /// or every issue the document raised.
+    #[expect(
+        clippy::unwrap_in_result,
+        reason = "a thread that does not start or a hold past the deadline fails the test"
+    )]
     fn held_on(
         stack: usize,
         schema: Value,
@@ -326,12 +335,16 @@ mod tests {
                     .and_then(|bound| bound.validate(&stream(&document, None)))
                     .map(|result| result.issues)
                     .map_err(|refused| refused.message);
+                #[expect(
+                    clippy::let_underscore_must_use,
+                    reason = "past the deadline nobody waits, and the test has failed"
+                )]
                 let _ = done.send(held);
             })
-            .expect("a thread");
+            .expect("a thread should start");
         finished
             .recv_timeout(DEADLINE)
-            .expect("bound and held within the deadline")
+            .expect("the schema should be bound and held within the deadline")
     }
 
     fn codes(issues: &[ValidationIssue]) -> Vec<&str> {
@@ -361,7 +374,8 @@ mod tests {
 
     #[test]
     fn a_schema_referring_to_itself_without_descending_is_refused_at_bind() {
-        let refused = held(json!({ "$ref": "#" }), "1".into()).expect_err("refused at bind");
+        let refused = held(json!({ "$ref": "#" }), "1".into())
+            .expect_err("the schema should be refused at bind");
         assert!(refused.contains("$ref '#'"), "{refused}");
     }
 
@@ -371,7 +385,7 @@ mod tests {
             "$defs": { "a": { "$ref": "#/$defs/b" }, "b": { "$ref": "#/$defs/a" } },
             "$ref": "#/$defs/a"
         });
-        let refused = held(mutual, "1".into()).expect_err("refused at bind");
+        let refused = held(mutual, "1".into()).expect_err("the schema should be refused at bind");
         assert!(refused.contains("$ref '#/$defs/a'"), "{refused}");
     }
 
@@ -387,7 +401,8 @@ mod tests {
             json!({ "oneOf": [{ "type": "string" }, { "$ref": "#" }] }),
             json!({ "not": { "$ref": "#" } }),
         ] {
-            let refused = held(cycle.clone(), "1".into()).expect_err("refused at bind");
+            let refused =
+                held(cycle.clone(), "1".into()).expect_err("the schema should be refused at bind");
             assert!(refused.contains("$ref '#'"), "{cycle}: {refused}");
         }
     }
@@ -405,7 +420,7 @@ mod tests {
             "$ref": "#/$defs/node"
         });
         assert_eq!(held(tree.clone(), nested(100, "1")), Ok(Vec::new()));
-        let departed = held(tree, nested(100, "\"x\"")).expect("bound");
+        let departed = held(tree, nested(100, "\"x\"")).expect("the schema should bind");
         assert_eq!(codes(&departed), ["type"]);
         let path = format!("{}/value", "/child".repeat(100));
         assert_eq!(departed[0].path.as_deref(), Some(path.as_str()));
@@ -416,7 +431,7 @@ mod tests {
             ] }] } } } },
             "$ref": "#/$defs/node"
         });
-        let stopped = held(winding, nested(110, "1")).expect("bound");
+        let stopped = held(winding, nested(110, "1")).expect("the schema should bind");
         assert_eq!(codes(&stopped), ["bound"], "{stopped:?}");
         let deep = stopped[0].path.as_deref().unwrap_or_default();
         assert!(deep.starts_with(&"/child".repeat(100)), "{deep}");
@@ -425,7 +440,8 @@ mod tests {
     #[test]
     fn a_chain_of_1000_references_is_refused_at_bind_without_overflow() {
         let chain = linked(1000, |next| json!({ "$ref": next }));
-        let refused = held_on(SMALL, chain, "\"x\"".into()).expect_err("refused at bind");
+        let refused = held_on(SMALL, chain, "\"x\"".into())
+            .expect_err("the schema should be refused at bind");
         assert!(refused.contains("512"), "{refused}");
     }
 
@@ -434,9 +450,10 @@ mod tests {
         // Each schema holds the place to the next twice: 2^40 walks unbounded.
         let doubling = linked(
             40,
-            |next| json!({ "allOf": [{ "$ref": next.clone() }, { "$ref": next }] }),
+            |next| json!({ "allOf": [{ "$ref": next }, { "$ref": next }] }),
         );
-        let stopped = held(doubling, "\"x\"".into()).expect("bound, not refused");
+        let stopped =
+            held(doubling, "\"x\"".into()).expect("the schema should bind, not be refused");
         assert_eq!(codes(&stopped), ["bound"], "{stopped:?}");
         assert_eq!(stopped[0].path.as_deref(), Some(""));
     }
@@ -453,7 +470,7 @@ mod tests {
                 &[given("reference", "/no/such/order.json")],
             )
             .err()
-            .expect("an unread file is refused");
+            .expect("a file that cannot be read should be refused");
         assert!(
             unread.message.contains("/no/such/order.json"),
             "{}",
@@ -462,7 +479,7 @@ mod tests {
         let refused = JsonSchemaFactory
             .open(Applies::Send, &[given("unheard_of", "x")])
             .err()
-            .expect("an unknown setting is refused");
+            .expect("an unknown setting should be refused");
         assert!(
             refused.message.contains("unheard_of"),
             "{}",
