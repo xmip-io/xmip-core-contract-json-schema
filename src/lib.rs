@@ -105,7 +105,7 @@ fn descriptor(id: String) -> ContractDescriptor {
     ContractDescriptor {
         id: ContractId(id),
         version: "1".to_string(),
-        representation: "application/json".to_string(),
+        representation: codec::mime::JSON.to_string(),
     }
 }
 
@@ -265,7 +265,7 @@ mod tests {
     fn identifies_by_media_type_or_first_byte() {
         let bare = JsonSchema::new();
         assert!(
-            bare.identify(&stream("x", Some("application/json")))
+            bare.identify(&stream("x", Some(codec::mime::JSON)))
                 .expect("a Stream in memory should be looked at")
         );
         assert!(
@@ -278,7 +278,7 @@ mod tests {
         );
         assert!(
             !bare
-                .identify(&stream("a,b", Some("text/csv")))
+                .identify(&stream("a,b", Some(codec::mime::CSV)))
                 .expect("a Stream in memory should be looked at")
         );
     }
