@@ -12,18 +12,30 @@
 //! schemas over and over, doubling at each level, stops there rather than
 //! running for ever; past either bound the walk ends with one issue coded
 //! `bound`, where it stopped.
+//!
+//! What a value alone answers is in `value`, an object's members in `member`
+//! and an array's items in `item`.
+
+mod item;
+mod member;
+mod value;
 
 use crate::chain::DEPTH;
-use crate::schema::{Additional, Keywords, Node, Schema};
+use crate::schema::{Dynamic, Keywords, Node, Schema};
 use contract::ValidationIssue;
 use contract::place::Place;
 use serde_json::Value;
+use std::collections::BTreeSet;
 
-/// How far a check may still go: the steps it has left and how many
-/// schemas deep it is.
+/// How far a check may still go, and the resources it came through.
 struct Walk {
+    /// The steps it has left.
     left: usize,
+    /// How many schemas deep it is.
     depth: usize,
+    /// The schema resources it is in, outermost first: the dynamic scope a
+    /// `$dynamicRef` looks through.
+    scope: Vec<usize>,
 }
 
 /// Where a check stopped, and which bound stopped it.
@@ -33,6 +45,44 @@ enum Stop {
     /// Out of steps.
     Spent(String),
 }
+
+/// What the keywords held to one place looked at in it: what
+/// `unevaluatedProperties` and `unevaluatedItems` leave alone. Kept only for
+/// a schema that has one of them.
+#[derive(Default)]
+struct Evaluated<'v> {
+    names: BTreeSet<&'v str>,
+    every_name: bool,
+    /// The items before this one, and those of `items` beside them.
+    to: usize,
+    items: BTreeSet<usize>,
+    every_item: bool,
+}
+
+impl Evaluated<'_> {
+    fn add(&mut self, mut other: Self) {
+        self.names.append(&mut other.names);
+        self.items.append(&mut other.items);
+        self.every_name |= other.every_name;
+        self.every_item |= other.every_item;
+        self.to = self.to.max(other.to);
+    }
+}
+
+/// One place in the instance: the value there, and where it is.
+#[derive(Clone, Copy)]
+struct Here<'v, 'p> {
+    value: &'v Value,
+    place: &'p Place<'p>,
+}
+
+impl Here<'_, '_> {
+    fn issue(&self, code: &'static str, message: impl Into<String>) -> ValidationIssue {
+        ValidationIssue::at(code, message, self.place.pointer())
+    }
+}
+
+type Issues = Vec<ValidationIssue>;
 
 impl Schema {
     /// Every way `instance`, read from `read` bytes, departs from this
@@ -45,9 +95,14 @@ impl Schema {
         let mut walk = Walk {
             left: steps,
             depth: 0,
+            scope: Vec::new(),
         };
         let mut issues = Vec::new();
-        let stopped = match self.node(0, instance, &Place::Root, &mut walk, &mut issues) {
+        let whole = Here {
+            value: instance,
+            place: &Place::Root,
+        };
+        let stopped = match self.below(0, whole, &mut walk, &mut issues) {
             Ok(()) => return issues,
             Err(Stop::Deep(path)) => ValidationIssue::at(
                 "bound",
@@ -67,328 +122,178 @@ impl Schema {
         issues
     }
 
-    /// Whether `instance` holds to node `id`, for a composition that only
-    /// asks.
-    fn holds(
+    /// Holds a place to node `id` where nobody asks what it evaluated: one
+    /// below the place its keywords were held to.
+    fn below(
         &self,
         id: usize,
-        instance: &Value,
-        place: &Place<'_>,
+        here: Here<'_, '_>,
         walk: &mut Walk,
+        out: &mut Issues,
+    ) -> Result<(), Stop> {
+        self.node(id, here, walk, &mut Evaluated::default(), out)
+    }
+
+    /// Whether the place holds to node `id`, for a composition that only
+    /// asks; what it evaluated counts where it does.
+    fn holds<'v>(
+        &self,
+        id: usize,
+        here: Here<'v, '_>,
+        walk: &mut Walk,
+        seen: &mut Evaluated<'v>,
     ) -> Result<bool, Stop> {
         let mut issues = Vec::new();
-        self.node(id, instance, place, walk, &mut issues)?;
+        let mut evaluated = Evaluated::default();
+        self.node(id, here, walk, &mut evaluated, &mut issues)?;
+        if issues.is_empty() && self.keeps {
+            seen.add(evaluated);
+        }
         Ok(issues.is_empty())
     }
 
-    /// Whether `instance` holds to any of `branches`, asking no further
-    /// once one does.
-    fn any_holds(
-        &self,
-        branches: &[usize],
-        instance: &Value,
-        place: &Place<'_>,
-        walk: &mut Walk,
-    ) -> Result<bool, Stop> {
-        for &branch in branches {
-            if self.holds(branch, instance, place, walk)? {
-                return Ok(true);
-            }
-        }
-        Ok(false)
-    }
-
-    /// Holds `instance` to node `id`: one step, and one schema deeper while
-    /// it lasts.
-    fn node(
+    /// Holds a place to node `id`: one step, and one schema deeper while it
+    /// lasts.
+    fn node<'v>(
         &self,
         id: usize,
-        instance: &Value,
-        place: &Place<'_>,
+        here: Here<'v, '_>,
         walk: &mut Walk,
-        out: &mut Vec<ValidationIssue>,
+        seen: &mut Evaluated<'v>,
+        out: &mut Issues,
     ) -> Result<(), Stop> {
         if walk.depth == DEPTH {
-            return Err(Stop::Deep(place.pointer()));
+            return Err(Stop::Deep(here.place.pointer()));
         }
         let Some(left) = walk.left.checked_sub(1) else {
-            return Err(Stop::Spent(place.pointer()));
+            return Err(Stop::Spent(here.place.pointer()));
         };
         walk.left = left;
-        walk.depth += 1;
-        let held = self.keywords(id, instance, place, walk, out);
-        walk.depth -= 1;
-        held
-    }
-
-    /// Holds `instance` to what node `id` says.
-    fn keywords(
-        &self,
-        id: usize,
-        instance: &Value,
-        place: &Place<'_>,
-        walk: &mut Walk,
-        out: &mut Vec<ValidationIssue>,
-    ) -> Result<(), Stop> {
         let keywords = match &self.nodes[id] {
             Node::Any => return Ok(()),
             Node::Nothing => {
-                out.push(issue("false", "nothing is allowed here", place));
+                out.push(here.issue("false", "nothing is allowed here"));
                 return Ok(());
             }
             Node::Keywords(keywords) => keywords,
         };
-        match &keywords.reference {
-            Some(Ok(target)) => self.node(*target, instance, place, walk, out)?,
-            Some(Err(reference)) => {
-                out.push(issue("$ref", format!("unresolvable {reference}"), place));
-            }
-            None => {}
+        walk.depth += 1;
+        let enters = walk.scope.last() != Some(&keywords.resource);
+        if enters {
+            walk.scope.push(keywords.resource);
         }
-        check_type(keywords, instance, place, out);
-        check_values(keywords, instance, place, out);
-        self.check_object(keywords, instance, place, walk, out)?;
-        self.check_array(keywords, instance, place, walk, out)?;
-        check_string(keywords, instance, place, out);
-        check_number(keywords, instance, place, out);
-        self.check_composition(keywords, instance, place, walk, out)
+        let held = self.keywords(keywords, here, walk, seen, out);
+        if enters {
+            walk.scope.pop();
+        }
+        walk.depth -= 1;
+        held
     }
 
-    fn check_object(
+    /// Holds a place to what one schema says; the keywords asking what the
+    /// others evaluated last.
+    fn keywords<'v>(
         &self,
         keywords: &Keywords,
-        instance: &Value,
-        place: &Place<'_>,
+        here: Here<'v, '_>,
         walk: &mut Walk,
-        out: &mut Vec<ValidationIssue>,
+        above: &mut Evaluated<'v>,
+        out: &mut Issues,
     ) -> Result<(), Stop> {
-        let Value::Object(members) = instance else {
-            return Ok(());
-        };
-        for name in &keywords.required {
-            if !members.contains_key(name) {
-                let message = format!("missing property {name}");
-                out.push(issue("required", message, &place.field(name)));
-            }
+        // What is evaluated here counts for the keywords here alone, and for
+        // the schema above once these are done.
+        let mut seen = Evaluated::default();
+        if let Some(target) = keywords.reference {
+            self.node(target, here, walk, &mut seen, out)?;
         }
-        for (name, value) in members {
-            let member = place.field(name);
-            match (keywords.properties.get(name), &keywords.additional) {
-                (Some(&id), _) | (None, &Additional::Schema(id)) => {
-                    self.node(id, value, &member, walk, out)?;
-                }
-                (None, Additional::Forbidden) => {
-                    out.push(issue(
-                        "additionalProperties",
-                        "is not a declared property",
-                        &member,
-                    ));
-                }
-                (None, Additional::Allowed) => {}
+        if let Some(dynamic) = keywords.dynamic {
+            let target = self.target(dynamic, &walk.scope);
+            self.node(target, here, walk, &mut seen, out)?;
+        }
+        value::check(keywords, here, out);
+        self.composition(keywords, here, walk, &mut seen, out)?;
+        match here.value {
+            Value::Object(members) => {
+                self.members(&keywords.object, (here, members), walk, &mut seen, out)?;
             }
+            Value::Array(items) => {
+                self.items(&keywords.array, (here, items), walk, &mut seen, out)?;
+            }
+            _ => {}
+        }
+        if self.keeps {
+            above.add(seen);
         }
         Ok(())
     }
 
-    fn check_array(
-        &self,
-        keywords: &Keywords,
-        instance: &Value,
-        place: &Place<'_>,
-        walk: &mut Walk,
-        out: &mut Vec<ValidationIssue>,
-    ) -> Result<(), Stop> {
-        let Value::Array(items) = instance else {
-            return Ok(());
-        };
-        let length = items.len() as u64;
-        if let Some(min) = keywords.min_items
-            && length < min
-        {
-            let message = format!("has {length} items, at least {min} required");
-            out.push(issue("minItems", message, place));
-        }
-        if let Some(max) = keywords.max_items
-            && length > max
-        {
-            let message = format!("has {length} items, at most {max} allowed");
-            out.push(issue("maxItems", message, place));
-        }
-        if let Some(id) = keywords.items {
-            for (index, item) in items.iter().enumerate() {
-                self.node(id, item, &place.index(index), walk, out)?;
-            }
-        }
-        Ok(())
+    /// Where a dynamic reference goes from the resources come through: the
+    /// outermost that has its anchor, else what it lands on.
+    fn target(&self, dynamic: Dynamic, scope: &[usize]) -> usize {
+        dynamic
+            .name
+            .and_then(|name| {
+                scope
+                    .iter()
+                    .find_map(|&resource| self.dynamic.get(&(resource, name)))
+            })
+            .copied()
+            .unwrap_or(dynamic.landed)
     }
 
-    fn check_composition(
+    /// The keywords that hold the same place to other schemas.
+    fn composition<'v>(
         &self,
         keywords: &Keywords,
-        instance: &Value,
-        place: &Place<'_>,
+        here: Here<'v, '_>,
         walk: &mut Walk,
-        out: &mut Vec<ValidationIssue>,
+        seen: &mut Evaluated<'v>,
+        out: &mut Issues,
     ) -> Result<(), Stop> {
         for &branch in &keywords.all_of {
-            self.node(branch, instance, place, walk, out)?;
+            self.node(branch, here, walk, seen, out)?;
         }
-        if !keywords.any_of.is_empty()
-            && !self.any_holds(&keywords.any_of, instance, place, walk)?
-        {
-            out.push(issue("anyOf", "matches none of the alternatives", place));
+        if !keywords.any_of.is_empty() {
+            let mut held = false;
+            for &branch in &keywords.any_of {
+                held |= self.holds(branch, here, walk, seen)?;
+                // One is enough, unless what the others evaluate is asked.
+                if held && !self.keeps {
+                    break;
+                }
+            }
+            if !held {
+                out.push(here.issue("anyOf", "matches none of the alternatives"));
+            }
         }
         if !keywords.one_of.is_empty() {
             let mut matching = 0;
             for &branch in &keywords.one_of {
-                if self.holds(branch, instance, place, walk)? {
+                if self.holds(branch, here, walk, seen)? {
                     matching += 1;
                 }
             }
             if matching != 1 {
                 let message = format!("matches {matching} alternatives, exactly one required");
-                out.push(issue("oneOf", message, place));
+                out.push(here.issue("oneOf", message));
             }
         }
         if let Some(forbidden) = keywords.not
-            && self.holds(forbidden, instance, place, walk)?
+            && self.holds(forbidden, here, walk, &mut Evaluated::default())?
         {
-            out.push(issue("not", "matches a schema it must not", place));
+            out.push(here.issue("not", "matches a schema it must not"));
+        }
+        if let Some(condition) = keywords.condition {
+            let branch = if self.holds(condition, here, walk, seen)? {
+                keywords.then
+            } else {
+                keywords.otherwise
+            };
+            if let Some(branch) = branch {
+                self.node(branch, here, walk, seen, out)?;
+            }
         }
         Ok(())
-    }
-}
-
-fn issue(code: &'static str, message: impl Into<String>, place: &Place<'_>) -> ValidationIssue {
-    ValidationIssue::at(code, message, place.pointer())
-}
-
-fn type_name(value: &Value) -> &'static str {
-    match value {
-        Value::Null => "null",
-        Value::Bool(_) => "boolean",
-        Value::Number(_) => "number",
-        Value::String(_) => "string",
-        Value::Array(_) => "array",
-        Value::Object(_) => "object",
-    }
-}
-
-fn is_integer(value: &Value) -> bool {
-    match value {
-        Value::Number(number) => {
-            number.is_i64() || number.is_u64() || number.as_f64().is_some_and(|f| f.fract() == 0.0)
-        }
-        _ => false,
-    }
-}
-
-fn has_type(instance: &Value, wanted: &str) -> bool {
-    match wanted {
-        "integer" => is_integer(instance),
-        "number" => instance.is_number(),
-        other => type_name(instance) == other,
-    }
-}
-
-fn check_type(
-    keywords: &Keywords,
-    instance: &Value,
-    place: &Place<'_>,
-    out: &mut Vec<ValidationIssue>,
-) {
-    let Some((allowed, listed)) = &keywords.types else {
-        return;
-    };
-    if !allowed.iter().any(|name| has_type(instance, name)) {
-        let message = format!("is {}, expected {listed}", type_name(instance));
-        out.push(issue("type", message, place));
-    }
-}
-
-fn check_values(
-    keywords: &Keywords,
-    instance: &Value,
-    place: &Place<'_>,
-    out: &mut Vec<ValidationIssue>,
-) {
-    if let Some(allowed) = &keywords.enumeration
-        && !allowed.contains(instance)
-    {
-        out.push(issue("enum", "is not one of the allowed values", place));
-    }
-    if let Some(expected) = &keywords.constant
-        && expected != instance
-    {
-        out.push(issue("const", format!("must be {expected}"), place));
-    }
-}
-
-fn check_string(
-    keywords: &Keywords,
-    instance: &Value,
-    place: &Place<'_>,
-    out: &mut Vec<ValidationIssue>,
-) {
-    let Value::String(text) = instance else {
-        return;
-    };
-    if keywords.min_length.is_some() || keywords.max_length.is_some() {
-        let length = text.chars().count() as u64;
-        if let Some(min) = keywords.min_length
-            && length < min
-        {
-            let message = format!("is {length} characters, at least {min} required");
-            out.push(issue("minLength", message, place));
-        }
-        if let Some(max) = keywords.max_length
-            && length > max
-        {
-            let message = format!("is {length} characters, at most {max} allowed");
-            out.push(issue("maxLength", message, place));
-        }
-    }
-    match &keywords.pattern {
-        Some(Ok(regex)) if !regex.is_match(text) => {
-            out.push(issue("pattern", "does not match the pattern", place));
-        }
-        Some(Err(pattern)) => {
-            let message = format!("{pattern:?} is not a pattern");
-            out.push(issue("pattern", message, place));
-        }
-        _ => {}
-    }
-    if let Some((format, name)) = &keywords.format
-        && !format.holds(text)
-    {
-        out.push(issue("format", format!("is not a {name}"), place));
-    }
-}
-
-fn check_number(
-    keywords: &Keywords,
-    instance: &Value,
-    place: &Place<'_>,
-    out: &mut Vec<ValidationIssue>,
-) {
-    let Some(number) = instance.as_f64() else {
-        return;
-    };
-    if keywords.minimum.is_some_and(|min| number < min) {
-        let message = format!("{number} is below the minimum");
-        out.push(issue("minimum", message, place));
-    }
-    if keywords.maximum.is_some_and(|max| number > max) {
-        let message = format!("{number} is above the maximum");
-        out.push(issue("maximum", message, place));
-    }
-    if keywords.exclusive_minimum.is_some_and(|min| number <= min) {
-        let message = format!("{number} is not above the minimum");
-        out.push(issue("exclusiveMinimum", message, place));
-    }
-    if keywords.exclusive_maximum.is_some_and(|max| number >= max) {
-        let message = format!("{number} is not below the maximum");
-        out.push(issue("exclusiveMaximum", message, place));
     }
 }
 
@@ -419,8 +324,6 @@ mod tests {
         });
         assert_eq!(codes(&schema, &json!({"id": "x"})), [] as [String; 0]);
         assert_eq!(codes(&schema, &json!({"id": 1})), ["type"]);
-        let dangling = json!({ "$ref": "#/$defs/nowhere" });
-        assert_eq!(codes(&dangling, &json!(1)), ["$ref"]);
         let escaped = json!({
             "$defs": { "a b": { "type": "null" } },
             "$ref": "#/$defs/a%20b"
@@ -457,13 +360,10 @@ mod tests {
     }
 
     #[test]
-    fn a_pattern_is_an_unanchored_search_and_a_bad_one_is_named() {
+    fn a_pattern_is_an_unanchored_search() {
         let schema = json!({ "pattern": "[A-Z]{2}\\d{4}" });
         assert_eq!(codes(&schema, &json!("ref SE1234 ok")), [] as [String; 0]);
         assert_eq!(codes(&schema, &json!("se1234")), ["pattern"]);
-        let broken = json!({ "pattern": "(" });
-        let named = issues(&broken, &json!("x"));
-        assert!(named[0].message.contains("is not a pattern"));
     }
 
     #[test]
@@ -501,5 +401,60 @@ mod tests {
             codes(&of("hostname-we-do-not-check"), &json!("anything")),
             [] as [String; 0]
         );
+    }
+
+    #[test]
+    fn what_was_skipped_until_2026_12_29_is_held() {
+        for (schema, instance, code) in [
+            (
+                json!({ "uniqueItems": true }),
+                json!([1, 1.0]),
+                "uniqueItems",
+            ),
+            (json!({ "multipleOf": 0.01 }), json!(19.995), "multipleOf"),
+            (json!({ "minProperties": 1 }), json!({}), "minProperties"),
+            (
+                json!({ "maxProperties": 0 }),
+                json!({"a": 1}),
+                "maxProperties",
+            ),
+            (
+                json!({ "contains": { "const": 1 } }),
+                json!([2]),
+                "contains",
+            ),
+            (
+                json!({ "prefixItems": [{ "type": "null" }] }),
+                json!([1]),
+                "type",
+            ),
+            (
+                json!({ "patternProperties": { "^a": false } }),
+                json!({"ab": 1}),
+                "false",
+            ),
+            (
+                json!({ "propertyNames": { "maxLength": 1 } }),
+                json!({"ab": 1}),
+                "propertyNames",
+            ),
+            (
+                json!({ "dependentRequired": { "a": ["b"] } }),
+                json!({"a": 1}),
+                "dependentRequired",
+            ),
+            (
+                json!({ "if": { "minimum": 10 }, "then": { "multipleOf": 10 } }),
+                json!(15),
+                "multipleOf",
+            ),
+            (
+                json!({ "allOf": [{ "properties": { "a": true } }], "unevaluatedProperties": false }),
+                json!({"a": 1, "b": 2}),
+                "unevaluatedProperties",
+            ),
+        ] {
+            assert_eq!(codes(&schema, &instance), [code], "{schema}");
+        }
     }
 }

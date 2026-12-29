@@ -1,44 +1,55 @@
-//! The JSON Schema vocabulary this contract evaluates, compiled once when a
-//! schema is bound.
+//! A JSON Schema, compiled once when it is bound: the whole of 2020-12, and
+//! of the releases before it back to draft-04, each as its `$schema` names
+//! it (`crate::dialect`).
 //!
-//! Core: boolean schemas, `$ref` to a location inside the same document
-//! (`#/$defs/...`, `#/definitions/...`, or any JSON pointer, percent-decoded
-//! as a URI fragment is), `allOf`, `anyOf`, `oneOf`, `not`. Validation:
-//! `type`, `enum`, `const`, `properties`, `required`, `additionalProperties`,
-//! `items`, `minItems`, `maxItems`, `minLength`, `maxLength`, `pattern`,
-//! `minimum`, `maximum`, `exclusiveMinimum`, `exclusiveMaximum`, and
-//! `format` for `date`, `time`, `date-time`, `email`, `uri`, `ipv4`, `ipv6`,
-//! `uuid` and `regex` — an assertion here, not an annotation, because a
-//! Location that names a format means it. Every other keyword and format is
-//! ignored, as the specification requires of an unknown one.
+//! The schema is read once, into a list of [`Node`]s: every keyword looked
+//! up, every reference landed ([`crate::resource`]), every `pattern` compiled
+//! to its automaton. A Stream is then held to the list ([`crate::check`])
+//! without reading the schema document again.
 //!
-//! The schema is read once, into a tree of [`Node`]s: every keyword looked up,
-//! every `$ref` resolved, every `pattern` compiled to its automaton. A
-//! Stream is then held to the tree ([`crate::check`]) without reading the
-//! schema document again.
+//! A schema that is not one is refused when it is bound, never at a Message:
+//! it is held to its own release's meta-schema, so a `minimum` written as text
+//! or an `items` of the wrong form is named, and a reference that lands
+//! nowhere, a pattern no automaton runs and a release not read here are
+//! refused by name.
+//!
+//! `format` is an assertion here, not an annotation, because a Location that
+//! names a format means it ([`crate::format`]); one no release names is
+//! ignored, as the specification requires. `contentEncoding`,
+//! `contentMediaType` and `contentSchema` are annotations, as it says.
 //!
 //! The compiler works from a list, never by recursion, and a schema that
 //! would hold one place in the instance to itself for ever, or to too long
 //! a chain, is refused when bound ([`crate::chain`]), so a long schema is
 //! read in the same stack as a short one.
 
+use crate::compile;
 use crate::format::Format;
+use crate::number::Decimal;
 use contract::ContractError;
 use regex::Regex;
-use serde_json::{Map, Value};
+use serde_json::Value;
 use std::collections::HashMap;
+
+/// The most departures of a schema from its meta-schema a refusal names.
+const NAMED: usize = 3;
 
 /// A bound JSON Schema, compiled.
 #[derive(Debug)]
 pub struct Schema {
     pub(crate) nodes: Vec<Node>,
+    /// The node a dynamic reference by a name, counted, goes to in a resource.
+    pub(crate) dynamic: HashMap<(usize, usize), usize>,
+    /// Whether any keyword asks what the others evaluated, which costs
+    /// keeping it.
+    pub(crate) keeps: bool,
     name: String,
 }
 
-/// One schema in the tree; the root is node 0.
+/// One schema in the list; the root is node 0.
 #[derive(Debug)]
 pub(crate) enum Node {
-    /// `true`, or anything that is not a schema at all: admits everything.
+    /// `true`: admits everything.
     Any,
     /// `false`: admits nothing.
     Nothing,
@@ -55,119 +66,183 @@ impl Node {
     }
 
     /// The nodes held to the same place in the instance as this one: its
-    /// `$ref`, `allOf`, `anyOf`, `oneOf` and `not`, followed without
-    /// descending, so they must end, and within [`crate::chain::DEPTH`].
+    /// `$ref`, `allOf`, `anyOf`, `oneOf`, `not`, `if`, `then`, `else` and
+    /// `dependentSchemas`, followed without descending, so they must end, and
+    /// within [`crate::chain::DEPTH`]. Where a dynamic reference goes is known
+    /// only at a Message; the check's own bound ends one that never does.
     pub(crate) fn in_place(&self) -> impl Iterator<Item = usize> + '_ {
         self.keywords().into_iter().flat_map(|keywords| {
             keywords
-                .reference()
+                .reference
                 .into_iter()
                 .chain(keywords.all_of.iter().copied())
                 .chain(keywords.any_of.iter().copied())
                 .chain(keywords.one_of.iter().copied())
                 .chain(keywords.not)
+                .chain(keywords.condition)
+                .chain(keywords.then)
+                .chain(keywords.otherwise)
+                .chain(keywords.object.dependent.iter().map(|&(_, id)| id))
         })
     }
+}
+
+/// A `$dynamicRef` or `$recursiveRef`: the node it lands on, and the name, by
+/// its number, an outer resource may take it over by.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Dynamic {
+    pub landed: usize,
+    pub name: Option<usize>,
 }
 
 /// The keywords one schema object carries, each read once.
 #[derive(Debug, Default)]
 pub(crate) struct Keywords {
-    /// The node `$ref` lands on, or the reference that does not land.
-    pub reference: Option<Result<usize, String>>,
+    /// The resource the schema is in, which a dynamic reference looks back
+    /// through.
+    pub resource: usize,
+    pub reference: Option<usize>,
+    pub dynamic: Option<Dynamic>,
     /// The type names `type` allows, and how a message lists them.
     pub types: Option<(Vec<String>, String)>,
+    /// Whether 1.0 is an integer: not in draft-04.
+    pub whole_is_integer: bool,
     pub enumeration: Option<Vec<Value>>,
     pub constant: Option<Value>,
-    pub required: Vec<String>,
-    pub properties: HashMap<String, usize>,
-    pub additional: Additional,
-    pub items: Option<usize>,
-    pub min_items: Option<u64>,
-    pub max_items: Option<u64>,
+    pub object: Members,
+    pub array: Items,
     pub min_length: Option<u64>,
     pub max_length: Option<u64>,
-    /// The compiled `pattern`, or the text that is not a pattern.
-    pub pattern: Option<Result<Regex, String>>,
+    pub pattern: Option<Regex>,
     /// A `format` this contract asserts, and its name.
     pub format: Option<(Format, String)>,
-    pub minimum: Option<f64>,
-    pub maximum: Option<f64>,
-    pub exclusive_minimum: Option<f64>,
-    pub exclusive_maximum: Option<f64>,
+    pub number: Limits,
     pub all_of: Vec<usize>,
     pub any_of: Vec<usize>,
     pub one_of: Vec<usize>,
     pub not: Option<usize>,
+    /// `if`, and what holds where it does and where it does not.
+    pub condition: Option<usize>,
+    pub then: Option<usize>,
+    pub otherwise: Option<usize>,
 }
 
-impl Keywords {
-    /// The node `$ref` lands on, when it lands.
-    pub(crate) fn reference(&self) -> Option<usize> {
-        self.reference
-            .as_ref()
-            .and_then(|landed| landed.as_ref().ok())
-            .copied()
-    }
-}
-
-/// What `additionalProperties` says of a member `properties` does not name.
+/// The keywords that look at an object.
 #[derive(Debug, Default)]
-pub(crate) enum Additional {
-    #[default]
-    Allowed,
-    Forbidden,
-    Schema(usize),
+pub(crate) struct Members {
+    pub required: Vec<String>,
+    /// `dependentRequired`: the names a member's presence requires.
+    pub requires: Vec<(String, Vec<String>)>,
+    /// `dependentSchemas`: the schema a member's presence holds the object to.
+    pub dependent: Vec<(String, usize)>,
+    pub min: Option<u64>,
+    pub max: Option<u64>,
+    pub names: Option<usize>,
+    pub properties: HashMap<String, usize>,
+    pub patterns: Vec<(Regex, usize)>,
+    pub additional: Option<usize>,
+    pub unevaluated: Option<usize>,
+}
+
+/// The keywords that look at an array.
+#[derive(Debug, Default)]
+pub(crate) struct Items {
+    pub min: Option<u64>,
+    pub max: Option<u64>,
+    pub unique: bool,
+    /// `prefixItems`, the first items one by one.
+    pub first: Vec<usize>,
+    /// The items after them.
+    pub rest: Option<usize>,
+    pub contains: Option<usize>,
+    pub min_contains: Option<u64>,
+    pub max_contains: Option<u64>,
+    /// Whether an item `contains` matches counts as evaluated: from 2020-12.
+    pub contains_evaluates: bool,
+    pub unevaluated: Option<usize>,
+}
+
+/// The keywords that look at a number.
+#[derive(Debug, Default)]
+pub(crate) struct Limits {
+    pub multiple_of: Option<Decimal>,
+    pub min: Option<Decimal>,
+    pub max: Option<Decimal>,
+    pub above: Option<Decimal>,
+    pub below: Option<Decimal>,
 }
 
 impl Schema {
     /// Compile `document` as a JSON Schema.
     ///
     /// # Errors
-    /// The document must itself be a JSON Schema: an object or a boolean,
-    /// whose every `$ref` lands inside it. A reference to another document
-    /// is refused, one over a network by name: Xmip fetches nothing a
-    /// schema names (ADR-0045, offline is the default). So is a schema that
-    /// holds a place in the instance to itself without descending, naming
-    /// the `$ref` that closes the cycle, and one that holds a place to more
-    /// than [`crate::chain::DEPTH`] schemas in a chain.
+    /// The document must itself be a JSON Schema, by the meta-schema of the
+    /// release it is written in, whose every reference lands inside it or in a
+    /// meta-schema. A reference to another document is refused, one over a
+    /// network by name: Xmip fetches nothing a schema names (ADR-0045, offline
+    /// is the default). So is a schema that holds a place in the instance to
+    /// itself without descending, naming the `$ref` that closes the cycle, and
+    /// one that holds a place to more than [`crate::chain::DEPTH`] schemas in a
+    /// chain.
     pub fn compile(document: &Value) -> Result<Self, ContractError> {
+        Self::beside(document, &[])
+    }
+
+    /// As [`Schema::compile`], where the schema may refer to the documents
+    /// `beside` it, each by the address it is given under.
+    ///
+    /// # Errors
+    /// As [`Schema::compile`].
+    pub fn beside(document: &Value, beside: &[(&str, &Value)]) -> Result<Self, ContractError> {
         if !(document.is_object() || document.is_boolean()) {
             return Err(ContractError::new(
                 "a JSON Schema is an object or a boolean",
             ));
         }
-        if let Some(outside) = outside(document) {
-            return Err(ContractError::new(if outside.contains("://") {
-                format!(
-                    "the schema refers to '{outside}' over a network, which Xmip never \
-                     fetches; bundle it into the schema under $defs"
-                )
-            } else {
-                format!(
-                    "the schema refers to '{outside}' in another document, which is not \
-                     followed; bundle it into the schema under $defs"
-                )
-            }));
+        let (dialect, schema) = compile::compiled(document, beside)?;
+        let mut departures = dialect
+            .metaschema()
+            .check(document, document.to_string().len());
+        departures.truncate(NAMED);
+        if departures.is_empty() {
+            return Ok(schema);
         }
-        let name = document
-            .get("$id")
-            .or_else(|| document.get("title"))
-            .and_then(Value::as_str)
-            .unwrap_or("bound")
-            .to_string();
-        let mut compiler = Compiler {
-            root: document,
-            nodes: Vec::new(),
-            sources: Vec::new(),
-            seen: HashMap::new(),
-        };
-        compiler.all(document);
-        crate::chain::ordered(&compiler.nodes, &compiler.sources)?;
-        Ok(Self {
-            nodes: compiler.nodes,
+        let named: Vec<String> = departures
+            .iter()
+            .map(|issue| {
+                let place = issue.path.as_deref().filter(|path| !path.is_empty());
+                format!("{} {}", place.unwrap_or("the schema"), issue.message)
+            })
+            .collect();
+        Err(ContractError::new(format!(
+            "the schema is not one of {}: {}",
+            dialect.uri(),
+            named.join("; ")
+        )))
+    }
+
+    /// A schema known to be one, a meta-schema, compiled.
+    pub(crate) fn unchecked(
+        document: &Value,
+        beside: &[(&str, &Value)],
+    ) -> Result<Self, ContractError> {
+        compile::compiled(document, beside).map(|(_, schema)| schema)
+    }
+
+    pub(crate) fn new(
+        nodes: Vec<Node>,
+        dynamic: HashMap<(usize, usize), usize>,
+        name: String,
+    ) -> Self {
+        let keeps = nodes.iter().filter_map(Node::keywords).any(|keywords| {
+            keywords.object.unevaluated.is_some() || keywords.array.unevaluated.is_some()
+        });
+        Self {
+            nodes,
+            dynamic,
+            keeps,
             name,
-        })
+        }
     }
 
     /// The schema's `$id`, else its `title`, else `bound`.
@@ -177,163 +252,48 @@ impl Schema {
     }
 }
 
-/// The first `$ref` under `value` that is not a fragment of the document
-/// itself.
-fn outside(value: &Value) -> Option<&str> {
-    match value {
-        Value::Object(object) => object
-            .get("$ref")
-            .and_then(Value::as_str)
-            .filter(|reference| !reference.starts_with('#'))
-            .or_else(|| object.values().find_map(outside)),
-        Value::Array(items) => items.iter().find_map(outside),
-        _ => None,
-    }
-}
-
-/// Compiles each schema object once, however many `$ref`s reach it, so a
-/// recursive schema is a cycle in the tree rather than an endless one; and
-/// from a worklist, one schema after another, never by recursion.
-struct Compiler<'a> {
-    root: &'a Value,
-    nodes: Vec<Node>,
-    /// The schema each node is compiled from, by id: those past
-    /// `nodes.len()` are still to compile.
-    sources: Vec<&'a Value>,
-    seen: HashMap<*const Value, usize>,
-}
-
-impl<'a> Compiler<'a> {
-    /// Compiles `document` as node 0, then every schema it reaches.
-    fn all(&mut self, document: &'a Value) {
-        self.node(document);
-        while let Some(&schema) = self.sources.get(self.nodes.len()) {
-            let node = match schema {
-                Value::Bool(false) => Node::Nothing,
-                Value::Object(keywords) => Node::Keywords(Box::new(self.keywords(keywords))),
-                _ => Node::Any,
-            };
-            self.nodes.push(node);
-        }
-    }
-
-    /// The id of `schema`: the one it has, or the next, compiled in turn.
-    fn node(&mut self, schema: &'a Value) -> usize {
-        let sources = &mut self.sources;
-        *self
-            .seen
-            .entry(std::ptr::from_ref(schema))
-            .or_insert_with(|| {
-                sources.push(schema);
-                sources.len() - 1
-            })
-    }
-
-    #[expect(
-        clippy::map_err_ignore,
-        reason = "a pattern that is none is reported by its own text, where a Stream meets it"
-    )]
-    fn keywords(&mut self, keywords: &'a Map<String, Value>) -> Keywords {
-        let number = |name: &str| keywords.get(name).and_then(Value::as_f64);
-        let count = |name: &str| keywords.get(name).and_then(Value::as_u64);
-        let mut compiled = Keywords {
-            enumeration: keywords.get("enum").and_then(Value::as_array).cloned(),
-            constant: keywords.get("const").cloned(),
-            min_items: count("minItems"),
-            max_items: count("maxItems"),
-            min_length: count("minLength"),
-            max_length: count("maxLength"),
-            minimum: number("minimum"),
-            maximum: number("maximum"),
-            exclusive_minimum: number("exclusiveMinimum"),
-            exclusive_maximum: number("exclusiveMaximum"),
-            ..Keywords::default()
-        };
-        if let Some(reference) = keywords.get("$ref").and_then(Value::as_str) {
-            compiled.reference = Some(
-                contract::reference::resolve(self.root, reference)
-                    .map(|target| self.node(target))
-                    .ok_or_else(|| reference.to_string()),
-            );
-        }
-        compiled.types = match keywords.get("type") {
-            Some(Value::String(one)) => Some(vec![one.clone()]),
-            Some(Value::Array(many)) => Some(
-                many.iter()
-                    .filter_map(Value::as_str)
-                    .map(str::to_string)
-                    .collect(),
-            ),
-            _ => None,
-        }
-        .map(|allowed: Vec<String>| {
-            let listed = allowed.join(" or ");
-            (allowed, listed)
-        });
-        if let Some(Value::Array(required)) = keywords.get("required") {
-            compiled.required = required
-                .iter()
-                .filter_map(Value::as_str)
-                .map(str::to_string)
-                .collect();
-        }
-        if let Some(properties) = keywords.get("properties").and_then(Value::as_object) {
-            for (name, schema) in properties {
-                let id = self.node(schema);
-                compiled.properties.insert(name.clone(), id);
-            }
-        }
-        compiled.additional = match keywords.get("additionalProperties") {
-            Some(Value::Bool(false)) => Additional::Forbidden,
-            Some(schema @ Value::Object(_)) => Additional::Schema(self.node(schema)),
-            _ => Additional::Allowed,
-        };
-        compiled.items = keywords.get("items").map(|schema| self.node(schema));
-        compiled.pattern = keywords
-            .get("pattern")
-            .and_then(Value::as_str)
-            .map(|pattern| Regex::new(pattern).map_err(|_| pattern.to_string()));
-        compiled.format = keywords
-            .get("format")
-            .and_then(Value::as_str)
-            .and_then(|name| Format::named(name).map(|format| (format, name.to_string())));
-        compiled.all_of = self.branches(keywords, "allOf");
-        compiled.any_of = self.branches(keywords, "anyOf");
-        compiled.one_of = self.branches(keywords, "oneOf");
-        compiled.not = keywords.get("not").map(|schema| self.node(schema));
-        compiled
-    }
-
-    fn branches(&mut self, keywords: &'a Map<String, Value>, name: &str) -> Vec<usize> {
-        keywords
-            .get(name)
-            .and_then(Value::as_array)
-            .map_or_default(|branches| branches.iter().map(|b| self.node(b)).collect())
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use serde_json::json;
 
+    fn refused(schema: &Value) -> String {
+        Schema::compile(schema)
+            .expect_err("the schema should be refused")
+            .to_string()
+    }
+
     #[test]
     fn a_reference_outside_the_schema_is_refused_and_never_fetched() {
         let remote = json!({ "properties": { "a": { "$ref": "https://example.test/a.json" } } });
-        let refused =
-            Schema::compile(&remote).expect_err("a reference outside the schema should be refused");
-        assert!(refused.to_string().contains("over a network"), "{refused}");
-        let other = json!({ "items": [{ "$ref": "common.json#/$defs/id" }] });
-        let refused =
-            Schema::compile(&other).expect_err("a reference outside the schema should be refused");
+        assert!(refused(&remote).contains("over a network"));
+        let other = json!({ "items": { "$ref": "common.json#/$defs/id" } });
+        assert!(refused(&other).contains("another document"));
+        assert!(refused(&json!({ "$ref": "#/$defs/nowhere" })).contains("'#/$defs/nowhere'"));
+        let bundled = json!({
+            "$ref": "https://example.test/a.json",
+            "$defs": { "a": { "$id": "https://example.test/a.json", "type": "string" } }
+        });
+        assert!(Schema::compile(&bundled).is_ok(), "bundled under $defs");
+    }
+
+    #[test]
+    fn a_schema_that_is_not_one_is_refused_at_bind_naming_the_place() {
+        let text = refused(&json!({ "properties": { "a": { "minimum": "5" } } }));
+        assert!(text.contains("/properties/a/minimum is string"), "{text}");
+        let legacy = refused(&json!({ "items": [{ "type": "string" }] }));
         assert!(
-            refused.to_string().contains("another document"),
-            "{refused}"
+            legacy.contains("/items") && legacy.contains("2020-12"),
+            "{legacy}"
         );
-        assert!(
-            Schema::compile(&json!({ "$schema": "https://json-schema.org/draft/2020-12/schema" }))
-                .is_ok()
-        );
+        let named = json!({
+            "$schema": "http://json-schema.org/draft-07/schema#",
+            "items": [{ "type": "string" }]
+        });
+        assert!(Schema::compile(&named).is_ok(), "draft-07 writes them so");
+        assert!(refused(&json!({ "pattern": "(" })).contains("is not a pattern"));
+        assert!(refused(&json!({ "pattern": "^(?!a)" })).contains("a look-ahead"));
+        assert!(refused(&json!({ "$schema": "urn:mine" })).contains("urn:mine"));
     }
 
     #[test]

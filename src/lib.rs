@@ -8,9 +8,10 @@
 //! Stream validated against that schema. An unbound contract is the first claim
 //! alone.
 //!
-//! The schema dialect is the JSON Schema core and validation vocabulary that
-//! [`schema`] documents; anything outside it is ignored, as the specification
-//! says an unknown keyword must be.
+//! The schema may be of any release from draft-04 to 2020-12, all of it, as
+//! [`schema`] documents. A keyword no release defines is ignored, as the
+//! specification requires; what this contract cannot hold is refused by name
+//! when the schema is bound.
 //!
 //! **Built with its `declaration` feature alone** the crate is
 //! [`declaration`].
@@ -23,7 +24,19 @@ pub mod chain;
 #[cfg(feature = "default")]
 pub mod check;
 #[cfg(feature = "default")]
+mod compile;
+#[cfg(feature = "default")]
+pub mod dialect;
+#[cfg(feature = "default")]
 pub mod format;
+#[cfg(feature = "default")]
+mod number;
+#[cfg(feature = "default")]
+mod pattern;
+#[cfg(feature = "default")]
+mod resource;
+#[cfg(feature = "default")]
+mod same;
 #[cfg(feature = "default")]
 pub mod schema;
 

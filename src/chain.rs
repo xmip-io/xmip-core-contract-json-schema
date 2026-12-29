@@ -1,6 +1,6 @@
 //! The chains of schemas one place in an instance is held to: a schema's
-//! `$ref`, `allOf`, `anyOf`, `oneOf` and `not` each hold the same place to
-//! another schema ([`Node::in_place`]), without descending.
+//! `$ref`, `allOf`, `not`, `if` and the others that do not descend
+//! ([`Node::in_place`]) each hold the same place to another schema.
 //!
 //! When a schema is bound, those edges are ordered by Kahn's algorithm,
 //! without recursion. A schema whose edges come back round would hold a
@@ -9,13 +9,12 @@
 //! [`DEPTH`] schemas. A check goes no deeper than [`DEPTH`] either
 //! ([`crate::check`]).
 
-use crate::schema::{Keywords, Node};
+use crate::schema::Node;
 use contract::ContractError;
 use serde_json::Value;
 
 /// The most schemas one place in an instance is held to at once: the
-/// longest chain of `$ref`, `allOf`, `anyOf`, `oneOf` and `not` a schema is
-/// bound with, and the deepest a check's walk goes before it stops.
+/// longest chain of them a schema is bound with, and the deepest a check's walk goes before it stops.
 pub const DEPTH: usize = 512;
 
 /// Kahn's algorithm over the edges [`Node::in_place`] names: the nodes
@@ -38,7 +37,7 @@ pub(crate) fn ordered(nodes: &[Node], sources: &[&Value]) -> Result<(), Contract
         if longest[id] > DEPTH {
             return Err(ContractError::new(format!(
                 "the schema holds one place in the instance to a chain of more than {DEPTH} \
-                 schemas through $ref, allOf, anyOf, oneOf and not, past the {DEPTH} Xmip follows"
+                 schemas without descending, past the {DEPTH} Xmip follows"
             )));
         }
         for to in nodes[id].in_place() {
@@ -99,7 +98,7 @@ fn closing(nodes: &[Node], waiting: &[usize]) -> usize {
         .find(|&(from, to)| {
             nodes[from]
                 .keywords()
-                .and_then(Keywords::reference)
+                .and_then(|keywords| keywords.reference)
                 .is_some_and(|target| target == to)
         })
         .map_or(cycle[0], |(from, _)| from)
