@@ -50,7 +50,7 @@ use schema::Schema;
 #[cfg(feature = "default")]
 use serde_json::Value;
 #[cfg(feature = "default")]
-use stream::Stream;
+use stream::XmipStream;
 #[cfg(feature = "default")]
 use xcore::settings::Settings;
 
@@ -115,7 +115,7 @@ impl Contract for JsonSchema {
         &self.descriptor
     }
 
-    fn identify(&self, stream: &Stream) -> Result<bool, ContractError> {
+    fn identify(&self, stream: &XmipStream) -> Result<bool, ContractError> {
         if stream.media_type().is_some_and(contract::media::is_json) {
             return Ok(true);
         }
@@ -129,7 +129,7 @@ impl Contract for JsonSchema {
     /// so well-formedness holds in bounded memory however large the
     /// Stream; bound, the document is read whole, as a schema's keywords
     /// look across it.
-    fn validate(&self, stream: &Stream) -> Result<ValidationResult, ContractError> {
+    fn validate(&self, stream: &XmipStream) -> Result<ValidationResult, ContractError> {
         let Some(schema) = &self.schema else {
             use serde::Deserialize as _;
             let reader = stream.reader().map_err(contract::unread)?;
