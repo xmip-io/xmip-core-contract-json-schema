@@ -128,7 +128,7 @@ impl Contract for JsonSchema {
     /// Bare, the Stream is read a piece at a time and nothing of it is kept,
     /// so well-formedness holds in bounded memory however large the
     /// Stream; bound, the document is read whole, as a schema's keywords
-    /// look across it.
+    /// look across it, once with the paths that read it (`BaseStream::form`).
     fn validate(&self, stream: &BaseStream) -> Result<ValidationResult, ContractError> {
         let Some(schema) = &self.schema else {
             use serde::Deserialize as _;
@@ -143,7 +143,7 @@ impl Contract for JsonSchema {
             });
         };
         let read = stream.load()?;
-        let instance = match serde_json::from_slice::<Value>(read) {
+        let instance = match stream.form(|_| serde_json::from_slice::<Value>(read)) {
             Ok(instance) => instance,
             Err(error) => return Ok(malformed(&error)),
         };
